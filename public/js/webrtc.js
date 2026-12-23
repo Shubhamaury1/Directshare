@@ -1,4 +1,4 @@
-import { $, formatBytes, setStatus } from "./utils.js";
+import { $, formatBytes, formatEta, setStatus } from "./utils.js";
 
 const CHUNK = 64 * 1024;
 
@@ -17,6 +17,8 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
   let sending = false;
   let receiving = false;
   let transferComplete = false;
+  let sendStartTime = 0;
+  let receiveStartTime = 0;
 
   function revokePreviewUrl() {
     if (completedBlobUrl) {
@@ -134,6 +136,7 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
           $("stopReceiveBtn").classList.remove("hidden");
           received = [];
           receivedBytes = 0;
+          receiveStartTime = Date.now();
           fileWriter = null;
           savedFileHandle = null;
           writeQueue = Promise.resolve();
@@ -238,8 +241,9 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
       const chunk = e.data;
       receivedBytes += chunk.byteLength;
       const pct = receiverFile ? Math.min(100, (receivedBytes / receiverFile.size) * 100) : 0;
+      const eta = formatEta(receivedBytes, receiverFile?.size || 0, receiveStartTime);
       $("receiveProgress").style.width = `${pct}%`;
-      $("receivePct").textContent = `${pct.toFixed(1)}%`;
+      $("receivePct").textContent = eta ? `${pct.toFixed(1)}% · ${eta}` : `${pct.toFixed(1)}%`;
       $("receiveBytes").textContent = `${formatBytes(receivedBytes)} / ${formatBytes(
         receiverFile?.size || 0
       )}`;
@@ -295,6 +299,7 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
     const file = getSelectedFile();
     if (!file || !channel || channel.readyState !== "open") return;
     sending = true;
+    sendStartTime = Date.now();
     let sendOffset = 0;
     $("sendBtn").disabled = true;
     $("stopSendBtn").classList.remove("hidden");
@@ -319,8 +324,9 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
         channel.send(chunk);
         sendOffset += chunk.byteLength;
         const pct = (sendOffset / file.size) * 100;
+        const eta = formatEta(sendOffset, file.size, sendStartTime);
         $("sendProgress").style.width = `${pct}%`;
-        $("sendPct").textContent = `${pct.toFixed(1)}%`;
+        $("sendPct").textContent = eta ? `${pct.toFixed(1)}% · ${eta}` : `${pct.toFixed(1)}%`;
         $("sendBytes").textContent = `${formatBytes(sendOffset)} / ${formatBytes(file.size)}`;
       }
       if (sendOffset >= file.size && sending) {
