@@ -19,6 +19,9 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
   let transferComplete = false;
   let sendStartTime = 0;
   let receiveStartTime = 0;
+  let signalQueue = Promise.resolve();
+  let pendingCandidates = [];
+  let iceServersPromise = null;
 
   function revokePreviewUrl() {
     if (completedBlobUrl) {
@@ -36,23 +39,31 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
 
   async function getIceServers() {
     if (iceServersCache) return iceServersCache;
-    try {
-      const res = await fetch("/api/ice-servers");
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-          iceServersCache = data.iceServers;
-          return iceServersCache;
+    if (!iceServersPromise) {
+      iceServersPromise = (async () => {
+        try {
+          const res = await fetch("/api/ice-servers");
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+              iceServersCache = data.iceServers;
+              return iceServersCache;
+            }
+          }
+        } catch {
+          // Fallback to public STUN
         }
-      }
-    } catch {
-      // Fallback to public STUN
+        return [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+        ];
+      })();
     }
-    return [
-      { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun1.l.google.com:19302" },
-    ];
+    return iceServersPromise;
   }
+
+  // Pre-fetch ICE servers so peer creation is instant
+  getIceServers();
 
   async function makePeer() {
     const iceServers = await getIceServers();
@@ -69,7 +80,12 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
       const isSender = getIsSender();
       if (pc.connectionState === "connected") {
         setStatus(isSender ? "senderStatus" : "receiverStatus", "Direct connection established.");
-      } else if (["disconnected", "failed", "closed"].includes(pc.connectionState)) {
+      } else if (pc.connectionState === "disconnected") {
+        setStatus(
+          isSender ? "senderStatus" : "receiverStatus",
+          "Connection unstable. Waiting to recover…"
+        );
+      } else if (["failed", "closed"].includes(pc.connectionState)) {
         if (isSender) {
           sending = false;
           $("sendBtn").disabled = true;
@@ -253,28 +269,39 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
     };
   }
 
-  async function handleSignal(data) {
-    try {
-      if (!pc) await makePeer();
-      if (data.description) {
-        await pc.setRemoteDescription(data.description);
-        if (data.description.type === "offer") {
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          socket.emit("signal", {
-            code: getRoomCode(),
-            data: { description: pc.localDescription },
-          });
+  function handleSignal(data) {
+    signalQueue = signalQueue.then(async () => {
+      try {
+        if (!pc) await makePeer();
+        if (data.description) {
+          await pc.setRemoteDescription(data.description);
+          for (const candidate of pendingCandidates) {
+            await pc.addIceCandidate(candidate);
+          }
+          pendingCandidates = [];
+          if (data.description.type === "offer") {
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            socket.emit("signal", {
+              code: getRoomCode(),
+              data: { description: pc.localDescription },
+            });
+          }
+        } else if (data.candidate) {
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(data.candidate);
+          } else {
+            pendingCandidates.push(data.candidate);
+          }
         }
-      } else if (data.candidate) {
-        await pc.addIceCandidate(data.candidate);
+      } catch (err) {
+        setStatus(
+          getIsSender() ? "senderStatus" : "receiverStatus",
+          "Connection error: " + err.message
+        );
       }
-    } catch (err) {
-      setStatus(
-        getIsSender() ? "senderStatus" : "receiverStatus",
-        "Connection error: " + err.message
-      );
-    }
+    });
+    return signalQueue;
   }
 
   async function startOffer() {
@@ -390,6 +417,8 @@ export function createPeerSession(socket, getRoomCode, getIsSender, getSelectedF
   async function resetPeer() {
     sending = false;
     receiving = false;
+    pendingCandidates = [];
+    signalQueue = Promise.resolve();
     if (channel) {
       try {
         channel.close();
